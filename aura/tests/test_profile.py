@@ -83,8 +83,11 @@ class PreviewTests(unittest.TestCase):
 
     def test_workflow_contains_no_publish(self):
         active=list((ROOT/".github/workflows").glob("*.yml"))
-        self.assertEqual([p.name for p in active], ["aura-preview.yml"])
-        content=active[0].read_text()
+        self.assertEqual({p.name for p in active}, {"aura-preview.yml", "aura-smoke.yml"})
+        for path in active:
+            self.verify_artifact_only_workflow(path.read_text())
+
+    def verify_artifact_only_workflow(self, content):
         for forbidden in ("secrets.", "id-token: write", "aws s3", "contents: write", "self-hosted\n", "schedule:", "push:"):
             self.assertNotIn(forbidden,content)
         self.assertIn("workflow_dispatch:", content)
