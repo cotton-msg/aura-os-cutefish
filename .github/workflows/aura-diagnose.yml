@@ -37,7 +37,7 @@ jobs:
       - name: Install disposable VM and console OCR tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 python3-pil tesseract-ocr
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 python3-pil tesseract-ocr xorriso
           /usr/bin/python3 -m unittest discover -s aura/smoke/tests -p test_diagnose.py -v
       - name: Inspect guest graphical target and display-manager logs
         run: |

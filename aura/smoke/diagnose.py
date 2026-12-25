@@ -5,35 +5,44 @@ import hashlib
 import io
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
 import time
 from PIL import Image, ImageOps
 from boot import Qmp, cmdline
+from verify import sha256
 
 BEGIN = "AURA_DIAG_BEGIN"
 END = "AURA_DIAG_END"
-# Short, fixed, operator-authored command; nothing is interpolated from OCR or
-# guest output. Only serial terminal settings are transiently adjusted.
-COMMANDS = (
-    "stty -F /dev/ttyS0 115200 clocal",
-    "exec >/dev/ttyS0 2>&1",
-    "echo " + BEGIN,
-    "systemctl get-default",
-    "systemctl is-active graphical.target display-manager.service cutefish-dm.service",
-    "systemctl --no-pager status cutefish-dm.service getty@tty2.service",
-    "systemctl --no-pager --failed",
-    "ls -l /etc/systemd/system/display-manager.service /etc/systemd/system/default.target",
-    "cat /proc/cmdline /etc/cutefish-dm.conf /sys/class/tty/tty0/active",
-    "ls -l /dev/dri /usr/share/wayland-sessions",
-    "loginctl list-sessions",
-    "loginctl seat-status seat0",
-    "journalctl -b --no-pager -u cutefish-dm -u getty@tty2 -u systemd-logind -n 150",
-    "journalctl -b -k --no-pager -g drm -n 70",
-    "echo " + END,
-)
-COMMAND = "sudo -n sh -c '" + "; ".join(COMMANDS) + "'"
+# Two short shell commands only, both fixed. The complete diagnostic payload
+# resides on a second guest-side read-only virtual CD (never a hard disk).
+MOUNT_COMMAND = "sudo -n mount -rL D /mnt"
+SCRIPT_COMMAND = "sudo -n sh /mnt/d.sh"
+PAYLOAD_SHA256 = "27006858ab496ef8ad8a3fa9fb5e7e3d71efef1d1f22f65459c578bbaf2e53e9"
+ISO_SHA256 = "13e76e602cb560624f846e8fa99aafdc1a922e73f369140733fce8b7777f0b25"
+
+# The observed 8x16 console's exact glyph masks, transcribed from the
+# already-verified VT2 banner/login/header/MOTD lines. Each byte is one
+# 8-pixel row; no OCR guesses, no glyphs from other systems.
+GLYPHS = {
+    " ": "00000000000000000000000000000000",
+    "-": "0000000000000000003c000000000000",
+    ".": "00000000000000000000000018180000",
+    "/": "00000000020204080810102040400000",
+    "D": "00000000784442424242424244780000",
+    "L": "000000004040404040404040407e0000",
+    "d": "0000000202023a4642424242463a0000",
+    "h": "0000004040405c624242424242420000",
+    "m": "00000000000076494949494949490000",
+    "n": "0000000000005c624242424242420000",
+    "o": "0000000000003c4242424242423c0000",
+    "r": "0000000000005c624240404040400000",
+    "s": "0000000000003c4240300c02423c0000",
+    "t": "000000001010107c10101010100c0000",
+    "u": "000000000000424242424242463a0000",
+}
 
 
 def keycodes(char):
@@ -140,15 +149,138 @@ def screenshot(qmp, scratch, out, stem, prompt_vt=None, corroborate=True):
     print("Prompt guard:", json.dumps(guard), flush=True)
     return guard["ready"]
 
+def make_diagnostic_cd(scratch, evidence, *, xorriso="xorriso"):
+    """Build and independently verify a tiny, non-bootable read-only ISO."""
+    payload = Path(__file__).with_name("diagnose_payload.sh")
+    if sha256(payload) != PAYLOAD_SHA256:
+        raise ValueError("Fixed guest diagnostic payload changed")
+    staging = scratch / "cd-content"
+    staging.mkdir()
+    (staging / "d.sh").write_bytes(payload.read_bytes())
+    media = scratch / "diagnostic.iso"
+    subprocess.run([xorriso,"-as","mkisofs","-quiet","-R","-V","D","-o",str(media),str(staging)],
+                   check=True, capture_output=True, timeout=30)
+    extracted = scratch / "verified-d.sh"
+    subprocess.run([xorriso,"-osirrox","on","-indev",str(media),"-extract","/d.sh",str(extracted)],
+                   check=True,capture_output=True,timeout=30)
+    info = subprocess.run([xorriso,"-indev",str(media),"-pvd_info"],check=True,
+                          capture_output=True,text=True,timeout=30)
+    if not re.search(r"(?m)^Volume Id\s*:\s*D\s*$",info.stdout+info.stderr):
+        raise ValueError("Unexpected diagnostic optical volume label")
+    if sha256(extracted) != PAYLOAD_SHA256 or extracted.read_bytes() != payload.read_bytes():
+        raise ValueError("Diagnostic optical payload mismatch")
+    if not 0 < media.stat().st_size < 2 * 1024**2:
+        raise ValueError("Unexpected diagnostic optical size")
+    media.chmod(0o444)
+    (evidence / "diagnostic-media.json").write_text(json.dumps({
+        "label": "D", "payload_path": "/d.sh", "payload_sha256": PAYLOAD_SHA256,
+        "read_only_optical": True, "media_size_bytes": media.stat().st_size,
+        "media_sha256": sha256(media),
+    },indent=2)+"\n")
+    return media
+
+
+def diagnostic_argv(iso, media, scratch, output):
+    cmd = cmdline(iso,"bios",scratch,output)
+    # q35 AHCI has one device per port. Keep the original boot DVD on
+    # port 0 and the non-bootable diagnostic CD explicitly on port 1.
+    cmd[cmd.index("ide-cd,drive=guestcd")] = "ide-cd,drive=guestcd,bus=ide.0,unit=0"
+    # No host paths visible as directories in the guest. The only other
+    # device is this verified, non-bootable, read-only optical medium.
+    cmd.extend(["-drive","if=none,id=diagcd,format=raw,media=cdrom,readonly=on,file="+
+                str(media).replace(",",",,"),"-device","ide-cd,drive=diagcd,bus=ide.1,unit=0"])
+    return cmd
+
+
+def line_pixels(mask, y, typed, *, cursor, blank_below):
+    if any(c not in GLYPHS for c in typed):
+        return False
+    if hashlib.sha256(mask.crop((0,y,104,y+16)).tobytes()).hexdigest() != EXPECTED_PROMPT:
+        return False
+    x = 104
+    for char in typed:
+        if mask.crop((x,y,x+8,y+16)).tobytes() != bytes.fromhex(GLYPHS[char]):
+            return False
+        x += 8
+    if x+8 > 1280:
+        return False
+    cursor_hash=hashlib.sha256(mask.crop((x,y,x+8,y+16)).tobytes()).hexdigest()
+    allowed_cursor = EXPECTED_CURSOR if cursor else {"374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb"}
+    return (cursor_hash in allowed_cursor
+            and mask.crop((x+8,y,1280,y+16)).getbbox() is None
+            and (not blank_below or mask.crop((0,y+16,1280,800)).getbbox() is None))
+
+
+def command_guard(frame, vt, row, typed):
+    """Prove exact command text before more key input or Enter."""
+    if frame.size != (1280,800) or vt not in EXPECTED_BANNER:
+        return False
+    if row not in (144,160):
+        return False
+    fixed = MOUNT_COMMAND if row == 144 else SCRIPT_COMMAND
+    if not fixed.startswith(typed):
+        return False
+    mask=frame.convert("L").point(lambda x:255 if x>=96 else 0,"1")
+    if hashlib.sha256(mask.crop(REGIONS["banner"]).tobytes()).hexdigest() != EXPECTED_BANNER[vt]:
+        return False
+    if hashlib.sha256(mask.crop(REGIONS["login"]).tobytes()).hexdigest() != EXPECTED_LOGIN:
+        return False
+    if row == 160 and not line_pixels(mask,144,MOUNT_COMMAND,cursor=False,blank_below=False):
+        return False
+    return line_pixels(mask,row,typed,cursor=True,blank_below=True)
+
+
+def frame_now(qmp, scratch):
+    target=scratch/"screen.ppm"
+    qmp.rpc("screendump",{"filename":str(target)})
+    with Image.open(target) as im:
+        im.load()
+        return im.copy()
+
+
+def wait_exact(qmp,scratch,output,vt,row,typed,stem,*,seconds=8,save=False):
+    """Never send another key until the previous prefix is visibly correct."""
+    until=time.monotonic()+seconds
+    while True:
+        frame=frame_now(qmp,scratch)
+        if command_guard(frame,vt,row,typed):
+            if save:
+                frame.save(output/(stem+".png"),format="PNG")
+            return
+        if time.monotonic() >= until:
+            frame.save(output/(stem+"-REJECTED.png"),format="PNG")
+            raise RuntimeError(f"Exact typed text not visible on row {row} ({len(typed)} characters); stopped before next key/Enter")
+        time.sleep(.3)
+
+
+def type_checked(qmp,scratch,output,vt,row,command,stem):
+    fixed=MOUNT_COMMAND if row==144 else SCRIPT_COMMAND if row==160 else None
+    if command != fixed:
+        raise ValueError("Only the two fixed diagnostic commands are supported")
+    wait_exact(qmp,scratch,output,vt,row,"",stem+"-start",seconds=12,save=True)
+    for i,char in enumerate(command,1):
+        # TCG input may be much slower than wall-clock QMP success.
+        # Pace key releases and prove each character arrived; do not retry
+        # a possibly delayed key, do not type over a mismatch.
+        send(qmp,keycodes(char),hold=160)
+        wait_exact(qmp,scratch,output,vt,row,command[:i],stem+f"-prefix-{i:02d}",seconds=6)
+    # Retain exact final display proof. Enter is sent ONLY after this succeeds.
+    wait_exact(qmp,scratch,output,vt,row,command,stem+"-typed",seconds=3,save=True)
+    send(qmp,["ret"],hold=160)
+
+
 def collect(iso, output):
     output.mkdir(parents=True, exist_ok=False)
+    if sha256(iso) != ISO_SHA256:
+        raise ValueError("Original live ISO SHA-256 mismatch")
     report = {"firmware":"bios","iso_unchanged":True,"network":False,"target_disk":False,
               "serial_begin":False,"serial_end":False,"desktop_verified":False}
     try:
         with tempfile.TemporaryDirectory(prefix="aura-diag-") as directory:
             scratch = Path(directory)
-            cmd = cmdline(iso, "bios", scratch, output)
-            print("Booting verified Aura OS without guest NIC or HDD.", flush=True)
+            media = make_diagnostic_cd(scratch,output)
+            cmd = diagnostic_argv(iso,media,scratch,output)
+            print("Booting original verified Aura ISO with one extra read-only diagnostic optical medium, no NIC/HDD.", flush=True)
             with (output / "qemu.log").open("wb") as error_log:
                 vm = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=error_log, bufsize=0,
@@ -156,6 +288,12 @@ def collect(iso, output):
                 qmp = None
                 try:
                     qmp = Qmp(vm)
+                    devices = qmp.rpc("query-block")
+                    report["block_devices"] = [{"name":d.get("device"),"removable":d.get("removable"),
+                                                "read_only":d.get("inserted",{}).get("ro")} for d in devices]
+                    if len(devices)!=2 or {d.get("device") for d in devices}!={"guestcd","diagcd"} or not all(
+                            d.get("removable") and d.get("inserted",{}).get("ro") for d in devices):
+                        raise RuntimeError("VM does not have exactly two read-only optical devices")
                     start = time.monotonic()
                     for elapsed in (5,45,100,170,215):
                         time.sleep(max(0,start+elapsed-time.monotonic()))
@@ -177,26 +315,22 @@ def collect(iso, output):
                     if selected is None:
                         raise RuntimeError("No exact known live user shell screen; no guest command was injected")
                     report["shell_vt"] = selected
-                    # Validate every key before beginning typing. A focused,
-                    # live-only shell is the sole target. No credentials sent.
-                    keys = [keycodes(char) for char in COMMAND]
-                    # OCR can take seconds; re-check the live framebuffer
-                    # immediately before typing, without another OCR delay.
-                    if not screenshot(qmp,scratch,output,"guest-prompt-recheck",
-                                      prompt_vt=selected,corroborate=False):
-                        raise RuntimeError("Known prompt changed before input; no command injected")
-                    print(f"Recognised Aura shell on VT{selected}. Collecting guest-only status.",flush=True)
-                    for key in keys:
-                        send(qmp, key)
-                    screenshot(qmp,scratch,output,"guest-command-typed")
-                    send(qmp, ["ret"])
+                    # Guest prompt was recognised. Next prove every character
+                    # of the short mount command on the real framebuffer.
+                    type_checked(qmp,scratch,output,selected,144,MOUNT_COMMAND,"mount-command")
+                    report["mount_command_verified_and_entered"] = True
+                    # An output-free successful mount returns a fresh prompt on
+                    # the next line. Errors/extra output fail closed, never run script.
+                    type_checked(qmp,scratch,output,selected,160,SCRIPT_COMMAND,"script-command")
+                    report["script_command_verified_and_entered"] = True
                     serial = output / "serial.log"
                     until = time.monotonic()+70
                     while time.monotonic()<until:
                         data = serial.read_text(errors="replace") if serial.exists() else ""
                         report["serial_begin"] = BEGIN in data.splitlines()
                         report["serial_end"] = END in data.splitlines()
-                        if report["serial_begin"] and report["serial_end"]:
+                        report["payload_sha_verified"] = (PAYLOAD_SHA256+"  /mnt/d.sh") in data.splitlines()
+                        if report["serial_begin"] and report["serial_end"] and report["payload_sha_verified"]:
                             break
                         time.sleep(2)
                     screenshot(qmp,scratch,output,"guest-command-result")
@@ -204,7 +338,7 @@ def collect(iso, output):
                         send(qmp,["ctrl","alt",f"f{vt}"])
                         time.sleep(2)
                         screenshot(qmp,scratch,output,f"vt{vt}-after")
-                    if not (report["serial_begin"] and report["serial_end"]):
+                    if not (report["serial_begin"] and report["serial_end"] and report.get("payload_sha_verified")):
                         raise RuntimeError("Guest serial report incomplete; inspect screenshots")
                     print("Complete read-only serial report captured. Inspect logs before any fix.",flush=True)
                     qmp.rpc("quit")

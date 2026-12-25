@@ -41,9 +41,9 @@ The manual **Diagnose Aura OS graphical boot (verified ISO)** workflow
 reuses the exact ISO without rebuilding it. First it records its natural
 boot. On the isolated BIOS guest it inspects VTs 1–3, then sends a fixed,
 read-only diagnostic command only after exact normalized pixel hashes match the previously verified live-user banner, automatic login and empty prompt on VT2 or VT3. The cropped 4× OCR is logged separately for corroboration; it cannot authorise typing.
-The command examines systemd, DM, logind, DRM and guest journal; it sends
-the report to the emulated serial output. It does not restart or install
-services, send credentials, mount any disks or connect a NIC. If a valid
+The fixed script examines systemd, DM, logind, DRM and guest journal; it
+sends the report to the emulated serial output. It does not restart or
+install services, send credentials, mount hard disks or connect a NIC. If a valid
 prompt cannot be found, it leaves screenshots and fails visibly. Review
 the actual logs and VT captures before changing any OS configuration.
 
@@ -53,3 +53,31 @@ proved the exact banner, separate automatic-login row and empty
 `aura@aura:~$` prompt. Pixel checks only permit the observed cursor
 blink states, require a blank prompt tail and a blank area below it,
 and reject other VTs / resolutions / changed prompt pixels.
+
+### Short, verified console input after QMP timing failure
+
+Run 51820233502 captured the correct idle live console but the long QMP
+command was visibly truncated/corrupted and the serial log was empty.
+The failure does not establish a Cutefish or GPU cause.
+
+The original live ISO is SHA-verified again, never repacked. The runner
+creates one separate tiny **read-only, nonbootable** optical volume `D`
+containing only our fixed `d.sh` (pinned SHA-256); xorriso independently
+extracts and verifies its bytes and volume ID before connecting it on
+AHCI port 1, while the original DVD is on port 0. QMP checks exactly two
+removable read-only devices. No HDD, host directory or NIC is attached.
+
+Only two commands can be typed, after recognising the exact guest prompt:
+
+    sudo -n mount -rL D /mnt
+    sudo -n sh /mnt/d.sh
+
+The first command mounts only the temporary guest optical volume read-only.
+The second is allowed only after its successful, empty-output return to
+the next console prompt. Each key is paced and verified against the
+previously observed actual guest 8×16 glyph masks before sending another;
+the complete input row must match before Enter. On any mismatch or
+timeout, the script saves the real screen and aborts **without Enter**
+for that incomplete command. Guest d.sh checks read-only optical source
+and label, then emits serial begin/end markers and its SHA-256. No
+logins/passwords, repair action or additional guest commands.
