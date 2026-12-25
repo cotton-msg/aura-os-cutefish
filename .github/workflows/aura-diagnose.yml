@@ -1,0 +1,52 @@
+name: Diagnose Aura OS graphical boot (verified ISO)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: aura-preview-0-1-diagnose
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    if: github.repository == 'cotton-msg/aura-os-cutefish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - name: Checkout diagnostics
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Download exact immutable Actions artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: cotton-msg/aura-os-cutefish
+          run-id: 51810890491
+          artifact-ids: 17859126164
+          path: ${{ runner.temp }}/aura-original-zip
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Verify the original ISO independently again
+        run: |
+          set -euo pipefail
+          mkdir diagnostics
+          python3 aura/smoke/verify.py "$RUNNER_TEMP/aura-original-zip" "$RUNNER_TEMP/aura-verified" diagnostics
+          grep -q '13e76e602cb560624f846e8fa99aafdc1a922e73f369140733fce8b7777f0b25' diagnostics/aura-os-0.1-preview-amd64.iso.sha256
+      - name: Install disposable VM and console OCR tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 python3-pil tesseract-ocr
+          /usr/bin/python3 -m unittest discover -s aura/smoke/tests -p test_diagnose.py -v
+      - name: Inspect guest graphical target and display-manager logs
+        run: |
+          timeout --kill-after=10s 550s /usr/bin/python3 aura/smoke/diagnose.py "$RUNNER_TEMP/aura-verified/aura-os-0.1-preview-amd64.iso" diagnostics/guest
+      - name: Upload small diagnostic artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: aura-os-0.1-graphical-diagnostics
+          path: diagnostics/
+          if-no-files-found: warn
+          retention-days: 7

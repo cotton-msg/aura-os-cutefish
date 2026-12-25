@@ -29,3 +29,20 @@ Output is a separate small QA artifact named `aura-os-0.1-vm-evidence` with
 7-day retention. No release, deploy or upstream publishing. The original
 ISO artifact expires 2027-01-01. Run only on the public project's standard
 free runner, with the original workflow artifact still available.
+
+## Graphical boot follow-up
+
+The original smoke run reached a real aura shell on tty2 (not the desktop).
+Cutefish DM v1.0 uses greeter VT1 and desktop VT2; it conflicts with getty
+on VT1 only. A tty2 console does not establish whether graphical.target,
+the display manager, getty contention or the virtual GPU caused failure.
+
+The manual **Diagnose Aura OS graphical boot (verified ISO)** workflow
+reuses the exact ISO without rebuilding it. First it records its natural
+boot. On the isolated BIOS guest it inspects VTs 1–3, then sends a fixed,
+read-only diagnostic command only after OCR identifies the live-user shell.
+The command examines systemd, DM, logind, DRM and guest journal; it sends
+the report to the emulated serial output. It does not restart or install
+services, send credentials, mount any disks or connect a NIC. If a valid
+prompt cannot be found, it leaves screenshots and fails visibly. Review
+the actual logs and VT captures before changing any OS configuration.
