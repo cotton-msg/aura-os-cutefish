@@ -81,3 +81,34 @@ timeout, the script saves the real screen and aborts **without Enter**
 for that incomplete command. Guest d.sh checks read-only optical source
 and label, then emits serial begin/end markers and its SHA-256. No
 logins/passwords, repair action or additional guest commands.
+
+### Direct kernel serial diagnostic (no simulated keyboard)
+
+Run 51822707417 used two verified optical devices, but even the very first
+QMP-injected character never appeared. The before/after real framebuffer
+images were pixel-identical and the fail-closed guard prevented Enter.
+No conclusion about the graphics failure was possible from that run.
+
+The manual **Diagnose Aura OS by direct kernel boot (serial)** job takes
+a different approach. It validates the original immutable ZIP digest and
+ISO digest/length, and reads only the known Linux 6.12.122 amd64 kernel,
+matching initrd and image checksum metadata via xorriso (no ISO mount).
+The regular-file paths, lengths, checksum manifest entries and x86 Linux
+boot header are checked. The original boot parameters from the pinned
+build profile are retained; only local serial console and diagnostic
+verbosity parameters are appended. Systemd 257 supports
+`systemd.journald.forward_to_console` and
+`systemd.journald.max_level_console`; the last serial console receives
+the guest journal automatically. No extra optical medium, guest keyboard,
+host folder, target hard drive or network is added.
+
+QEMU TCG directly starts those verified kernel/initrd bytes, with the
+original read-only Aura ISO as the sole guest block device. It captures
+real framebuffers throughout, the raw serial log and focused DM/DRM
+lines. It verifies the original ISO remains unchanged before returning.
+This is **not** a BIOS/UEFI bootloader test, and is not an installation
+or desktop success assertion. Review the real serial and screenshot
+evidence. If automatic forwarding still cannot establish the exact
+failure, a separately built instrumented QA-only live image with a
+read-only status collector is the appropriate next step; do not overwrite
+the original artifact or guess at a production fix.

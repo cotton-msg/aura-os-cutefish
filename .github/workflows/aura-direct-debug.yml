@@ -1,0 +1,51 @@
+name: Diagnose Aura OS by direct kernel boot (serial)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: aura-preview-0-1-direct-debug
+  cancel-in-progress: false
+
+jobs:
+  direct-boot:
+    if: github.repository == 'cotton-msg/aura-os-cutefish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - name: Checkout direct boot diagnostics
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Download exact immutable Actions artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          github-token: ${{ github.token }}
+          repository: cotton-msg/aura-os-cutefish
+          run-id: 51810890491
+          artifact-ids: 17859126164
+          path: ${{ runner.temp }}/aura-original-zip
+          skip-decompress: true
+          digest-mismatch: error
+      - name: Reverify original ZIP and ISO
+        run: |
+          set -euo pipefail
+          mkdir diagnostics
+          python3 aura/smoke/verify.py "$RUNNER_TEMP/aura-original-zip" "$RUNNER_TEMP/aura-verified" diagnostics
+      - name: Install isolated boot tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 python3-pil xorriso
+          /usr/bin/python3 -m unittest discover -s aura/smoke/tests -p test_direct_boot.py -v
+      - name: Capture direct kernel serial and screen
+        run: |
+          timeout --kill-after=10s 355s /usr/bin/python3 aura/smoke/direct_boot.py "$RUNNER_TEMP/aura-verified/aura-os-0.1-preview-amd64.iso" diagnostics/guest
+      - name: Upload serial and screen evidence only
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: aura-os-0.1-direct-kernel-diagnostics
+          path: diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
