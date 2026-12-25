@@ -180,3 +180,31 @@ class DirectBootTests(unittest.TestCase):
                                 str(target)],preexec_fn=direct.qemu_file_limit,capture_output=True)
             self.assertNotEqual(run.returncode,0)
             self.assertLessEqual(target.stat().st_size,4096)
+
+    def test_vm_vector_profile_only_changes_cpu_value(self):
+        args=(self.root/"aura.iso",self.root/"kernel",self.root/"initrd",self.root,self.root)
+        baseline=direct.direct_argv(*args)
+        variant=direct.direct_argv(*args,cpu_profile="llvmpipe-128")
+        self.assertEqual(len(baseline),len(variant))
+        differences=[i for i,(a,b) in enumerate(zip(baseline,variant)) if a!=b]
+        self.assertEqual(differences,[baseline.index("-cpu")+1])
+        self.assertEqual(baseline[differences[0]],"max")
+        self.assertEqual(variant[differences[0]],"max,avx=off,avx2=off,fma=off,f16c=off")
+        self.assertEqual(variant[variant.index("-smp")+1],"2")
+        self.assertIn("virtio-vga",variant)
+        with self.assertRaises(ValueError):
+            direct.direct_argv(*args,cpu_profile="untrusted-profile")
+
+    def test_renderer_observations_distinguish_vector_width_and_crash(self):
+        serial=self.root/"serial.log"
+        serial.write_text(
+            "[  103.701516] cutefish-compositor[1354]: cutefish.render: GLES renderer: llvmpipe (LLVM 19.1.7, 256 bits)\n"
+            "[  108.350351] cutefish-compositor[1354]: cutefish.wayland: cutefish-compositor started, WAYLAND_DISPLAY=cutefish-0\n"
+            "[  118.507065] systemd-coredump[1413]: Process 1354 (cutefish-compos) of user 1000 terminated abnormally with signal 11/SEGV, processing...\n"
+            "[  128.126629] cutefish-compositor[1469]: cutefish.render: GLES renderer: llvmpipe (LLVM 19.1.7, 128 bits)\n"
+        )
+        result=direct.renderer_observations(serial)
+        self.assertEqual(result["llvmpipe_vector_bits"],[128,256])
+        self.assertEqual(result["llvmpipe_renderer_events"],2)
+        self.assertEqual(result["compositor_sigsegv_events"],1)
+        self.assertEqual(result["compositor_started_events"],1)

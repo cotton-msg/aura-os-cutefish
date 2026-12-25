@@ -39,6 +39,9 @@ SCREENSHOT_BUDGET = 24 * 1024**2
 LOG_LIMIT = 8 * 1024**2
 FOCUS_LIMIT = 512 * 1024
 MAX_FOCUS_LINE = 8192
+# VM-only diagnostic profiles. Default retains the exact previous QEMU CPU.
+CPU_PROFILES = {"baseline": "max",
+                "llvmpipe-128": "max,avx=off,avx2=off,fma=off,f16c=off"}
 
 
 def require(ok, message):
@@ -124,8 +127,10 @@ def extract_verified_boot(iso, scratch, evidence, *, xorriso="xorriso", digest=I
     return files[KERNEL],files[INITRD]
 
 
-def direct_argv(iso,kernel,initrd,temp,out):
+def direct_argv(iso,kernel,initrd,temp,out,cpu_profile="baseline"):
+    require(cpu_profile in CPU_PROFILES,"Unknown allowlisted virtual CPU profile")
     base=cmdline(iso,"bios",temp,out)
+    base[base.index("-cpu")+1]=CPU_PROFILES[cpu_profile]
     # QEMU's direct-kernel option ROM starts the supplied original boot
     # files. Do not select the DVD bootloader's 'd' boot order in this mode.
     pos=base.index("-boot")
@@ -279,17 +284,50 @@ def finish_logs(output):
     return sizes
 
 
-def capture(iso,output):
+
+def renderer_observations(serial):
+    """Bounded, factual observations only; no automatic desktop verdict."""
+    counts={"llvmpipe_renderer_events":0,"llvmpipe_vector_bits":[],
+            "compositor_sigsegv_events":0,"compositor_started_events":0}
+    widths=set()
+    if not serial.is_file():
+        return counts
+    renderer=re.compile(r"cutefish-compositor\[\d+\]:.*GLES renderer: llvmpipe \(LLVM [^,]+, (128|256|512) bits\)")
+    fault=re.compile(r"Process \d+ \(cutefish-compos\) of user \d+ terminated abnormally with signal 11/SEGV")
+    started=re.compile(r"cutefish-compositor\[\d+\]:.*cutefish-compositor started, WAYLAND_DISPLAY=")
+    with serial.open("rb") as f:
+        remaining=LOG_LIMIT
+        while remaining:
+            raw=f.readline(min(65536,remaining))
+            if not raw:
+                break
+            remaining-=len(raw)
+            line=raw.decode(errors="replace")
+            match=renderer.search(line)
+            if match:
+                counts["llvmpipe_renderer_events"]+=1
+                widths.add(int(match[1]))
+            if fault.search(line):
+                counts["compositor_sigsegv_events"]+=1
+            if started.search(line):
+                counts["compositor_started_events"]+=1
+    counts["llvmpipe_vector_bits"]=sorted(widths)
+    return counts
+
+
+def capture(iso,output,cpu_profile="baseline"):
+    require(cpu_profile in CPU_PROFILES,"Unknown allowlisted virtual CPU profile")
     output.mkdir(parents=True,exist_ok=False)
     collection=ScreenCollection(output)
     report={"boot_mode":"direct-kernel","bios_uefi_bootloader_test":False,
+            "cpu_profile":cpu_profile,"qemu_cpu":CPU_PROFILES[cpu_profile],
             "original_iso_unchanged":False,"desktop_verified":False,"frames":[]}
     try:
         with tempfile.TemporaryDirectory(prefix="aura-direct-") as directory:
             scratch=Path(directory)
             kernel,initrd=extract_verified_boot(iso,scratch,output)
-            args=direct_argv(iso,kernel,initrd,scratch,output)
-            print("Starting direct kernel diagnostic of the exact verified original ISO; no keyboard input.",flush=True)
+            args=direct_argv(iso,kernel,initrd,scratch,output,cpu_profile)
+            print("Starting original verified ISO direct-kernel diagnosis:",CPU_PROFILES[cpu_profile],"; no keyboard input.",flush=True)
             with (output/"qemu.log").open("wb") as error_log:
                 vm=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
                                     stderr=error_log,bufsize=0,preexec_fn=qemu_file_limit,
@@ -332,17 +370,24 @@ def capture(iso,output):
         report["final_image"]=collection.final_image
         report["screenshot_retained_bytes"]=collection.total
         report["serial_diagnostics_received"]=report["serial_original_bytes"]>0
+        report.update(renderer_observations(output/"serial.log"))
+        if cpu_profile=="llvmpipe-128":
+            report["expected_128_bit_renderer_observed"]=report["llvmpipe_vector_bits"]==[128]
+        print("Renderer observations:",{k:report[k] for k in ("llvmpipe_vector_bits","compositor_sigsegv_events","compositor_started_events")},flush=True)
         (output/"direct-boot.json").write_text(json.dumps(report,indent=2)+"\n")
     if report["serial_original_bytes"]==0:
         raise RuntimeError("No serial diagnostics arrived; review real framebuffer")
+    if cpu_profile=="llvmpipe-128" and not report["expected_128_bit_renderer_observed"]:
+        raise RuntimeError("Expected 128-bit llvmpipe renderer not verified; see actual serial/screen evidence")
 
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("iso",type=Path)
     parser.add_argument("output",type=Path)
+    parser.add_argument("--cpu-profile",choices=tuple(CPU_PROFILES),default="baseline")
     args=parser.parse_args()
-    capture(args.iso.absolute(),args.output.resolve())
+    capture(args.iso.absolute(),args.output.resolve(),args.cpu_profile)
 
 
 if __name__=="__main__":

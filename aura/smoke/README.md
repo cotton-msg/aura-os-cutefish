@@ -123,3 +123,38 @@ latest distinct real framebuffer, and record evictions/final filename
 in `direct-boot.json`. Both logs are capped defensively after exit, and
 the focused serial excerpt streams bounded chunks/lines into a 512 KiB
 latest-match budget. Size-triggered failures remain visible in QA evidence.
+
+### One VM-only llvmpipe A/B diagnostic
+
+Original run [51825610877](https://github.com/cotton-msg/aura-os-cutefish/actions/runs/51825610877)
+verified the immutable ISO and kernel/initrd. Graphical target and the
+Cutefish compositor started. The real serial log showed DRM virtio_gpu,
+atomic modesetting, Virtual-1 1280×800, Mesa EGL and **llvmpipe LLVM
+19.1.7, 256-bit**. Fifteen recurring compositor SIGSEGVs followed; no
+desktop was verified.
+
+Offline symbolization using exact Debian-signed mesa-libgallium and its
+matching debug-symbol package (both 25.0.7-2+deb13u1, build ID
+f34ab849e878d8ffbbb15533a597ca31ebd583ec) mapped actual recorded fault
+offsets to `lp_rast_shade_tile` / `rasterize_scene` / `thread_function`;
+the main-thread stack included LLVMBuildBitCast, `visit_alu`,
+`lp_build_nir_llvm`, `generate_fragment`, `llvmpipe_update_fs` and
+`llvmpipe_draw_vbo`. A separate stack included
+`lp_build_intrinsic_binary_anylength`. Relevant exact source:
+[Debian Mesa Gallivm native-width selection](https://sources.debian.org/src/mesa/25.0.7-2%2Bdeb13u1/src/gallium/auxiliary/gallivm/lp_bld_init_common.c/).
+[Debian Mesa CPU capability detection](https://sources.debian.org/src/mesa/25.0.7-2%2Bdeb13u1/src/util/u_cpu_detect.c/) sets 128 by default, 256 when AVX is present, and 512 when AVX512F is present. The default native vector width is the detected maximum capped at 256;
+this is a renderer/JIT fault under this particular virtual configuration,
+not proof of a fault on real hardware or an explanation of the exact root
+cause.
+
+The next manual direct diagnostic changes **one QEMU CPU argument only**:
+`max,avx=off,avx2=off,fma=off,f16c=off`. The original verified ISO,
+kernel/initrd, virtual GPU, machine, RAM, 2 vCPUs, logging arguments and
+capture timings stay the same. No change to firmware, driver packages,
+system-wide Mesa settings, PAM, production profile or hardware. The
+baseline CLI default remains `max`. This is a fixed allowlisted VM-only
+experiment, not a released repair. Verify the actual renderer reports 128
+bits in guest serial output; if not, fail visibly. The JSON reports
+observed vector widths, compositor starts and SIGSEGV events, but never
+automatically claims a desktop. Compare real framebuffer and serial
+logs against the original baseline before deciding what to change.
