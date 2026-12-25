@@ -40,9 +40,16 @@ the display manager, getty contention or the virtual GPU caused failure.
 The manual **Diagnose Aura OS graphical boot (verified ISO)** workflow
 reuses the exact ISO without rebuilding it. First it records its natural
 boot. On the isolated BIOS guest it inspects VTs 1–3, then sends a fixed,
-read-only diagnostic command only after OCR identifies the live-user shell.
+read-only diagnostic command only after exact normalized pixel hashes match the previously verified live-user banner, automatic login and empty prompt on VT2 or VT3. The cropped 4× OCR is logged separately for corroboration; it cannot authorise typing.
 The command examines systemd, DM, logind, DRM and guest journal; it sends
 the report to the emulated serial output. It does not restart or install
 services, send credentials, mount any disks or connect a NIC. If a valid
 prompt cannot be found, it leaves screenshots and fails visibly. Review
 the actual logs and VT captures before changing any OS configuration.
+
+Guard references: run 51817493324, real BIOS `vt2-prompt.png` and
+`vt3-prompt.png`, manually inspected. Their 1280×800 guest frames
+proved the exact banner, separate automatic-login row and empty
+`aura@aura:~$` prompt. Pixel checks only permit the observed cursor
+blink states, require a blank prompt tail and a blank area below it,
+and reject other VTs / resolutions / changed prompt pixels.

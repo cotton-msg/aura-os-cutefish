@@ -1,5 +1,9 @@
 from pathlib import Path
 import sys
+import base64
+import json
+import zlib
+from PIL import Image
 import unittest
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
@@ -7,12 +11,42 @@ import diagnose
 
 
 class DiagnosticTests(unittest.TestCase):
-    def test_only_real_prompt_is_accepted(self):
-        self.assertTrue(diagnose.console_ready("Aura OS 0.1 Live Preview\naura@aura:~$\n"))
-        for text in ["Aura OS 0.1 Live Preview aura tty2\naura login:",
-                     "aura@aura:~$ sudo something",
-                     "aura@other:~$", "aura@aura:~#", "aura@aura:~$ echo"]:
-            self.assertFalse(diagnose.console_ready(text))
+    def fixture(self, vt):
+        data = json.loads((Path(__file__).parent / "console_rows.json").read_text())[str(vt)]
+        frame = Image.new("1", (1280,800))
+        for name, box in diagnose.REGIONS.items():
+            raw = zlib.decompress(base64.b64decode(data[name]))
+            crop = Image.frombytes("1",(box[2]-box[0],box[3]-box[1]),raw)
+            frame.paste(crop,(box[0],box[1]))
+        return frame.convert("RGB")
+
+    def test_verified_guest_console_rows(self):
+        for vt in (2,3):
+            self.assertTrue(diagnose.screen_guard(self.fixture(vt),vt)["ready"])
+        # An independently blinking cursor does not alter the prompt identity.
+        frame = self.fixture(2)
+        frame.paste(self.fixture(3).crop(diagnose.REGIONS["cursor"]),(104,144))
+        self.assertTrue(diagnose.screen_guard(frame,2)["ready"])
+
+    def test_wrong_vt_resolution_or_banner_rejected(self):
+        self.assertFalse(diagnose.screen_guard(self.fixture(2),3)["ready"])
+        self.assertFalse(diagnose.screen_guard(self.fixture(2),1)["ready"])
+        self.assertFalse(diagnose.screen_guard(self.fixture(2).resize((640,400)),2)["ready"])
+        frame = self.fixture(2)
+        frame.paste((0,0,0), diagnose.REGIONS["banner"])
+        self.assertFalse(diagnose.screen_guard(frame,2)["ready"])
+
+    def test_wrong_login_and_prompt_rejected(self):
+        for row in ("login","prompt"):
+            frame = self.fixture(2)
+            frame.paste((0,0,0), diagnose.REGIONS[row])
+            self.assertFalse(diagnose.screen_guard(frame,2)["ready"])
+
+    def test_reject_command_or_output_after_prompt(self):
+        for point in [(120,150),(0,175),(105,148)]:
+            frame = self.fixture(2)
+            frame.putpixel(point,(255,255,255))
+            self.assertFalse(diagnose.screen_guard(frame,2)["ready"])
 
     def test_fixed_command_all_characters_are_supported(self):
         self.assertTrue(diagnose.COMMAND.startswith("sudo -n sh -c '"))

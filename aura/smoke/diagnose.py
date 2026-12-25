@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Read-only guest diagnosis of the exact ISO. No guest network or target disk."""
 import argparse
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 import time
-from PIL import Image
+from PIL import Image, ImageOps
 from boot import Qmp, cmdline
 
 BEGIN = "AURA_DIAG_BEGIN"
@@ -62,35 +62,83 @@ def send(qmp, keys, hold=18):
     time.sleep((hold + 23)/1000)
 
 
-def console_ready(text):
-    # Require the known fresh live-user shell prompt, not merely a login label
-    # or the image's marketing/title. Never type on an unrecognised screen.
-    return bool(re.search(r"(?im)^\s*aura\s*@\s*aura\s*[:;]\s*~\s*\$\s*$", text))
+# Pixel templates derived from the exact previous run (51817493324):
+# genuine 1280x800 BIOS VT2/VT3 prompt screenshots of the immutable 0.1 ISO.
+# The separate rows contain only stock live banner/autologin/prompt and
+# no private content. SHA-256 of their normalized 1-bit pixel masks, NOT
+# fuzzy OCR, is the admission criterion; OCR is retained as corroboration.
+REGIONS = {
+    "banner": (0, 16, 320, 32),
+    "login": (0, 32, 320, 48),
+    "prompt": (0, 144, 104, 160),
+    "cursor": (104, 144, 112, 160),
+}
+EXPECTED_BANNER = {
+    2: "a8eca914bba5cab4c8ea1a6ec9510c0a84995b822cdfbc8892fc5d714375df76",
+    3: "23454244f7fe5c24101c8bb3d3381f7f46a5e9614f7b3861fd28f49e5138a3de",
+}
+EXPECTED_LOGIN = "6737e4b556f8e35530dda11a446ca72ab511f557d50cec07cbcc26741a5e2a30"
+EXPECTED_PROMPT = "890ce74a72e9db12ba9b842721b9413e450193f2af5fa59fecef3cfb2831cb97"
+EXPECTED_CURSOR = {
+    "374708fff7719dd5979ec875d56cd2286f6d3cf7ec317a3b25632aab28ec37bb",
+    "4b7f9b12e71e443054cddf6e3972739d4dfc7e0d1dcf6701d9807bfe4fefdc49",
+}
 
 
-def screenshot(qmp, scratch, out, stem, ocr=False):
+def screen_guard(frame, vt):
+    """Match only the previously verified idle live console, including the VT."""
+    result = {"vt": vt, "size": list(frame.size), "ready": False}
+    if frame.size != (1280, 800) or vt not in EXPECTED_BANNER:
+        return result
+    mask = frame.convert("L").point(lambda x: 255 if x >= 96 else 0, "1")
+    hashes = {name: hashlib.sha256(mask.crop(box).tobytes()).hexdigest()
+              for name, box in REGIONS.items()}
+    result.update(pixel_sha256=hashes, banner=hashes["banner"] == EXPECTED_BANNER[vt],
+                  automatic_login=hashes["login"] == EXPECTED_LOGIN,
+                  live_prompt=hashes["prompt"] == EXPECTED_PROMPT,
+                  cursor=hashes["cursor"] in EXPECTED_CURSOR,
+                  blank_tail=mask.crop((112, 144, 1280, 160)).getbbox() is None,
+                  blank_below=mask.crop((0, 160, 1280, 800)).getbbox() is None)
+    result["ready"] = all(result[name] for name in
+                          ("banner", "automatic_login", "live_prompt", "cursor",
+                           "blank_tail", "blank_below"))
+    return result
+
+
+def line_ocr(frame, name):
+    """Cropped OCR is supporting evidence, never authority to type."""
+    whitelist = ("aura@:$~ " if name == "prompt" else
+                 "AuraOS0123456789.LivePrevwttylogin:()· ")
+    crop = frame.convert("L").crop(REGIONS[name])
+    enlarged = crop.resize((crop.width * 4, crop.height * 4), Image.Resampling.NEAREST)
+    enlarged = ImageOps.expand(ImageOps.invert(enlarged), 20, fill=255)
+    payload = io.BytesIO()
+    enlarged.save(payload, format="PNG")
+    completed = subprocess.run(
+        ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7",
+         "-c", f"tessedit_char_whitelist={whitelist}"],
+        input=payload.getvalue(), capture_output=True, timeout=15, check=True)
+    return completed.stdout.decode(errors="replace").strip()
+
+
+def screenshot(qmp, scratch, out, stem, prompt_vt=None, corroborate=True):
     target = scratch / "screen.ppm"
     qmp.rpc("screendump", {"filename": str(target)})
     with Image.open(target) as frame:
         frame.load()
         frame.save(out / (stem + ".png"), format="PNG")
-        if not ocr:
-            return ""
-        buf = io.BytesIO()
-        frame.resize((frame.width*2, frame.height*2), Image.Resampling.NEAREST).save(buf, format="PNG")
-    # OCR is solely a guard before injecting a fixed diagnostic command.
-    chunks = []
-    for mode in ("6", "11"):
-        completed = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "--psm", mode],
-                                   input=buf.getvalue(), capture_output=True, timeout=15, check=True)
-        text = completed.stdout.decode(errors="replace")
-        chunks.append(text)
-        if console_ready(text):
-            break
-    text = "\n".join(chunks)
-    (out / (stem + ".txt")).write_text(text)
-    return text
-
+        if prompt_vt is None:
+            return False
+        guard = screen_guard(frame, prompt_vt)
+        if corroborate and frame.size == (1280, 800):
+            try:
+                guard["cropped_ocr"] = {name:line_ocr(frame,name)
+                                        for name in ("banner","login","prompt")}
+            except (subprocess.SubprocessError, OSError) as exc:
+                guard["ocr_error"] = str(exc)
+    (out / (stem + ".json")).write_text(json.dumps(guard, indent=2) + "\n")
+    print("Prompt guard:", json.dumps(guard), flush=True)
+    return guard["ready"]
 
 def collect(iso, output):
     output.mkdir(parents=True, exist_ok=False)
@@ -120,19 +168,23 @@ def collect(iso, output):
                         time.sleep(3)
                         screenshot(qmp,scratch,output,f"vt{vt}-before")
                     selected = None
-                    for vt in (2,3,1):
+                    for vt in (2,3):
                         send(qmp, ["ctrl","alt",f"f{vt}"])
                         time.sleep(3)
-                        text = screenshot(qmp,scratch,output,f"vt{vt}-prompt",ocr=True)
-                        if console_ready(text):
+                        if screenshot(qmp,scratch,output,f"vt{vt}-prompt",prompt_vt=vt):
                             selected = vt
                             break
                     if selected is None:
-                        raise RuntimeError("No matching live user shell prompt; no guest command was injected")
+                        raise RuntimeError("No exact known live user shell screen; no guest command was injected")
                     report["shell_vt"] = selected
                     # Validate every key before beginning typing. A focused,
                     # live-only shell is the sole target. No credentials sent.
                     keys = [keycodes(char) for char in COMMAND]
+                    # OCR can take seconds; re-check the live framebuffer
+                    # immediately before typing, without another OCR delay.
+                    if not screenshot(qmp,scratch,output,"guest-prompt-recheck",
+                                      prompt_vt=selected,corroborate=False):
+                        raise RuntimeError("Known prompt changed before input; no command injected")
                     print(f"Recognised Aura shell on VT{selected}. Collecting guest-only status.",flush=True)
                     for key in keys:
                         send(qmp, key)
