@@ -1,6 +1,10 @@
 name: Diagnose Aura OS by direct kernel boot (serial)
 on:
-  workflow_dispatch:
+  push:
+    branches:
+      - work/aura-llvmpipe-128-once-1225
+    paths:
+      - .github/workflows/aura-direct-debug.yml
 permissions:
   contents: read
   actions: read
@@ -10,7 +14,15 @@ concurrency:
 
 jobs:
   direct-boot:
-    if: github.repository == 'cotton-msg/aura-os-cutefish'
+    if: >-
+      github.repository == 'cotton-msg/aura-os-cutefish' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/work/aura-llvmpipe-128-once-1225' &&
+      github.event.before == '3ab785cae39a362357f00d30c2e6bb0c84cd074d' &&
+      github.event.created == false &&
+      github.event.deleted == false &&
+      github.event.forced == false &&
+      github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 14
     steps:

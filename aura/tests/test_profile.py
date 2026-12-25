@@ -85,10 +85,55 @@ class PreviewTests(unittest.TestCase):
         active=list((ROOT/".github/workflows").glob("*.yml"))
         self.assertEqual({p.name for p in active}, {"aura-preview.yml", "aura-smoke.yml", "aura-diagnose.yml", "aura-direct-debug.yml"})
         for path in active:
-            self.verify_artifact_only_workflow(path.read_text())
+            self.verify_artifact_only_workflow(path.name, path.read_text())
 
-    def verify_artifact_only_workflow(self, content):
-        for forbidden in ("secrets.", "id-token: write", "aws s3", "contents: write", "self-hosted\n", "schedule:", "push:"):
+    def verify_artifact_only_workflow(self, name, content):
+        for forbidden in ("secrets.", "id-token: write", "aws s3", "contents: write", "self-hosted\n", "schedule:"):
             self.assertNotIn(forbidden,content)
-        self.assertIn("workflow_dispatch:", content)
         self.assertIn("persist-credentials: false", content)
+        if "push:" not in content:
+            self.assertIn("workflow_dispatch:", content)
+            return
+        # The disposable diagnostic branch has one exact transition from
+        # the already reviewed CPU experiment. This exception is not valid
+        # for main, any other workflow, later pushes, force pushes or reruns.
+        self.assertEqual(name, "aura-direct-debug.yml")
+        self.assertNotIn("workflow_dispatch:",content)
+        self.assertEqual(content.count("\n  push:\n"),1)
+        trigger=content.split("\non:\n",1)[1].split("\npermissions:\n",1)[0]
+        self.assertEqual(trigger,"""  push:
+    branches:
+      - work/aura-llvmpipe-128-once-1225
+    paths:
+      - .github/workflows/aura-direct-debug.yml""")
+        self.assertIn("permissions:\n  contents: read\n  actions: read\n",content)
+        self.assertIn("""  direct-boot:
+    if: >-
+      github.repository == 'cotton-msg/aura-os-cutefish' &&
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/work/aura-llvmpipe-128-once-1225' &&
+      github.event.before == '3ab785cae39a362357f00d30c2e6bb0c84cd074d' &&
+      github.event.created == false &&
+      github.event.deleted == false &&
+      github.event.forced == false &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+""",content)
+
+    def test_one_shot_rejects_broader_trigger_or_replay(self):
+        path=ROOT/".github/workflows/aura-direct-debug.yml"
+        content=path.read_text()
+        if "push:" not in content:
+            return
+        self.verify_artifact_only_workflow(path.name,content)
+        for old,new in [
+            ("- work/aura-llvmpipe-128-once-1225","- main"),
+            ("- .github/workflows/aura-direct-debug.yml","- '**'"),
+            ("github.event.before == '3ab785cae39a362357f00d30c2e6bb0c84cd074d'","github.event.before != ''"),
+            ("github.event.forced == false","github.event.forced == true"),
+            ("github.run_attempt == 1","github.run_attempt >= 1"),
+            ("on:\n  push:","on:\n  pull_request:\n  push:"),
+        ]:
+            with self.assertRaises(AssertionError):
+                self.verify_artifact_only_workflow(path.name,content.replace(old,new,1))
