@@ -1,0 +1,11 @@
+#!/bin/sh
+# live-build runs binary hooks from inside the binary/ tree.
+set -eu
+# Preserve the generated kernels, rescue/failsafe options and exact entry syntax.
+for dir in boot/grub isolinux syslinux; do
+    [ -d "$dir" ] || continue
+    find "$dir" -name '*.cfg' -type f -exec sed -Ei \
+        '/^[[:space:]]*(menuentry|menu label|menu title) /I{s/Live system/Aura OS Live/g;s/Debian GNU\/Linux/Aura OS/g;s/Debian (GNU\/)?Linux/Aura OS/g;s/Debian Live/Aura OS Live/g;s/(^|[[:space:]"])Cutefish([[:space:]"]|$)/\1Aura OS\2/g;}' {} +
+done
+mkdir -p .disk
+printf '%s\n' 'Aura OS 0.1 · Live Preview · Debian 13 amd64' > .disk/info

@@ -1,0 +1,44 @@
+name: Build Aura OS Live Preview
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out source (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build in disposable Debian 13
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir artifact
+          # Never bind /dev or any physical output disk. The privileged builder
+          # runs only on this ephemeral hosted VM, never on a self-hosted runner.
+          # It receives source via git archive, not .git, credentials or a Docker socket.
+          git archive --format=tar HEAD > "$RUNNER_TEMP/aura-source.tar"
+          docker run --rm --privileged \
+            -v "$RUNNER_TEMP/aura-source.tar:/source.tar:ro" \
+            -v "$PWD/artifact:/result" debian:trixie bash -euc '
+              apt-get update
+              apt-get install -y --no-install-recommends live-build apt-utils ca-certificates python3-pil fonts-dejavu-core
+              mkdir /src
+              tar xf /source.tar -C /src
+              cd /src
+              python3 -m unittest discover -s aura/tests -v
+              AURA_DISPOSABLE_BUILDER=1 aura/build.sh --build /build
+              cp /build/aura-os-0.1-preview-amd64.{iso,iso.sha256,packages} /result/
+            '
+          (cd artifact && sha256sum -c aura-os-0.1-preview-amd64.iso.sha256)
+      - name: Downloadable test artifacts (not a public release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: aura-os-0.1-preview-amd64
+          path: artifact/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

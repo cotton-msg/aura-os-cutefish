@@ -1,0 +1,9 @@
+# Upstream and licensing
+
+Aura OS is an independent Rassvet downstream, not an official Cutefish or Debian product. Base: [cutefishos/packaging](https://github.com/cutefishos/packaging/tree/291b3751a774d5b400c93f5cad4b33abc1fe4c09), commit `291b3751a774d5b400c93f5cad4b33abc1fe4c09`, Debian 13 (trixie). This pins **the profile**, not every nightly package. Package versions are captured in the build manifest; the archive is rolling.
+
+No blanket upstream licence is inferred. Keep each `debian/<package>/debian/copyright` and the installed `/usr/share/doc/*/copyright` records. For example, the desktop metapackage specifies BSD-3-Clause; upstream wallpapers have separate photo terms. Do not silently relicense, claim ownership, or publish binary releases without checking licences and source-offer obligations package by package. Preserve trademarks only for truthful identification. The preview's selected background and splash mark are original and generated locally. Upstream optional wallpaper collections, if installed as dependencies, retain their authorship and notices.
+
+New files authored specifically for the Aura overlay (excluding archived workflows and any imported material) are released under the MIT licence in `aura/LICENSE`. The DejaVu font used for the rendered name is a system dependency; its licence is in the fonts-dejavu-core package. Archived upstream GitHub Actions under `aura/upstream-workflows/` are reference copies, not active workflows.
+
+Desktop and image identity both read the official upstream sources at their original names. APT verifies Debian metadata normally; for the extra Cutefish suite the candidate selects signing fingerprint `5F527F0CB9764BA0AF99BAE5F4A430BC9E1091A7` and verifies the bundled public key byte-for-byte before staging. Review key rotations instead of bypassing signature checks.

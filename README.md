@@ -1,3 +1,11 @@
+# Aura OS · Рассвет
+
+**[Сборка и проверка live-профиля →](aura/README.md)**
+
+Независимый форк сборочной конфигурации Cutefish. Предварительный live-образ — без дискового установщика. Ниже сохранена архивная документация upstream.
+
+---
+
 # packaging
 
 Distribution packaging for the Cutefish desktop. The project repositories carry

@@ -1,0 +1,11 @@
+PRETTY_NAME="Aura OS 0.1 (Live Preview)"
+NAME="Aura OS"
+ID=aura
+ID_LIKE="cutefish debian"
+VERSION="0.1 (Live Preview)"
+VERSION_ID="0.1"
+VERSION_CODENAME=trixie
+VARIANT="Live Preview"
+VARIANT_ID=live
+HOME_URL="https://xn--80aej5bgaj.xyz/"
+BUG_REPORT_URL="https://github.com/cotton-msg/aura-os-cutefish/issues"
