@@ -3,6 +3,8 @@ import tempfile
 import subprocess
 import sys
 import os
+import io
+from PIL import Image
 import unittest
 from unittest.mock import patch
 
@@ -106,3 +108,75 @@ class DirectBootTests(unittest.TestCase):
             direct.extract_verified_boot(iso,dest,evidence,xorriso=xorriso,
                                          digest=sha256(iso),length=iso.stat().st_size)
         self.assertFalse((dest/"kernel").exists())
+
+    def test_screenshot_budget_dedupe_and_latest_retained(self):
+        # Actual PNG sizes for different solid colors, not hand-waved accounting.
+        frames=[Image.new("RGB",(16,16),color) for color in ("red","blue","green")]
+        def length(frame):
+            buf=io.BytesIO()
+            frame.save(buf,format="PNG")
+            return buf.tell()
+        budget=max(map(length,frames))
+        collection=direct.ScreenCollection(self.root,budget=budget)
+        first=collection.add(frames[0],5)
+        duplicate=collection.add(frames[0],25)
+        self.assertEqual(first["image"],duplicate["image"])
+        self.assertTrue(duplicate["deduplicated"])
+        self.assertEqual(len(list(self.root.glob("*.png"))),1)
+        second=collection.add(frames[1],55)
+        self.assertIsNone(first["image"])
+        self.assertTrue(first["evicted_to_keep_latest"])
+        self.assertIsNone(duplicate["image"])
+        self.assertEqual(collection.final_image,second["image"])
+        third=collection.add(frames[2],100)
+        self.assertEqual(collection.final_image,third["image"])
+        self.assertTrue((self.root/collection.final_image).exists())
+        self.assertLessEqual(sum(p.stat().st_size for p in self.root.glob("*.png")),budget)
+
+    def test_oversized_png_rejected_without_eviction(self):
+        first=Image.new("RGB",(1,1),"black")
+        buf=io.BytesIO()
+        first.save(buf,format="PNG")
+        collection=direct.ScreenCollection(self.root,budget=buf.tell())
+        collection.add(first,5)
+        latest=collection.final_image
+        bigger=Image.new("RGB",(256,256),"white")
+        with self.assertRaisesRegex(ValueError,"Single PNG exceeds"):
+            collection.add(bigger,25)
+        self.assertEqual(collection.final_image,latest)
+        self.assertTrue((self.root/latest).is_file())
+
+    def test_both_logs_bounded_and_focus_bytes_bounded(self):
+        serial=self.root/"serial.log"
+        qemu=self.root/"qemu.log"
+        serial.write_bytes(b"drm " + b"a"*100000 + b"\n"+b"error final\n")
+        qemu.write_bytes(b"begin"+b"x"*100000+b"tail")
+        with patch.object(direct,"LOG_LIMIT",4096):
+            sizes=direct.finish_logs(self.root)
+        self.assertGreater(sizes["serial_original_bytes"],4096)
+        self.assertGreater(sizes["qemu_log_original_bytes"],4096)
+        self.assertEqual(serial.stat().st_size,4096)
+        self.assertEqual(qemu.stat().st_size,4096)
+        self.assertTrue(qemu.read_bytes().endswith(b"tail"))
+        serial.write_bytes(b"drm " + b"z"*100000+b"\n"+b"error newest\n")
+        focus=self.root/"focused.txt"
+        used=direct.focused_excerpt(serial,focus,limit=128)
+        self.assertEqual(focus.stat().st_size,used)
+        self.assertLessEqual(used,128)
+        self.assertIn(b"error newest",focus.read_bytes())
+
+    def test_runtime_checks_fail_closed_and_resource_limit_is_hard(self):
+        class Alive:
+            def poll(self):
+                return None
+        log=self.root/"serial.log"
+        log.write_bytes(b"x"*4096)
+        with patch.object(direct,"LOG_LIMIT",4096):
+            with self.assertRaisesRegex(RuntimeError,"runtime size limit"):
+                direct.check_runtime(Alive(),self.root,0)
+            target=self.root/"bounded-child"
+            run=subprocess.run([sys.executable,"-c",
+                                "from pathlib import Path; import sys; Path(sys.argv[1]).write_bytes(b'x'*8192)",
+                                str(target)],preexec_fn=direct.qemu_file_limit,capture_output=True)
+            self.assertNotEqual(run.returncode,0)
+            self.assertLessEqual(target.stat().st_size,4096)

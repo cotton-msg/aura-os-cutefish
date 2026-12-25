@@ -112,3 +112,14 @@ evidence. If automatic forwarding still cannot establish the exact
 failure, a separately built instrumented QA-only live image with a
 read-only status collector is the appropriate next step; do not overwrite
 the original artifact or guess at a production fix.
+
+Direct diagnostic evidence bounds: the QEMU child gets a hard per-file
+8 MiB `RLIMIT_FSIZE` (core dumps disabled); host polls serial and QEMU
+stderr size every second and aborts at the cap. A normal 1280×800 guest
+PPM is about 3 MiB. PPM dimensions/format are checked before loading.
+Retained unique PNGs total at most 24 MiB; identical frames reference
+one PNG. If needed, evict the oldest retained PNG(s) while keeping the
+latest distinct real framebuffer, and record evictions/final filename
+in `direct-boot.json`. Both logs are capped defensively after exit, and
+the focused serial excerpt streams bounded chunks/lines into a 512 KiB
+latest-match budget. Size-triggered failures remain visible in QA evidence.

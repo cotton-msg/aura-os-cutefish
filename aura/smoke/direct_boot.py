@@ -5,11 +5,14 @@ This is a diagnostic boot, not a BIOS/UEFI boot-loader test. The original
 ISO bytes, guest storage and software are never changed.
 """
 import argparse
+from collections import OrderedDict, deque
+import io
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import resource
 import stat
 import subprocess
 import tempfile
@@ -32,6 +35,10 @@ DIAG_ARGS = ("console=tty0 console=ttyS0,115200n8 loglevel=6 systemd.show_status
              "systemd.journald.max_level_console=info")
 APPEND = ORIGINAL_ARGS + " " + DIAG_ARGS
 CAPTURES = (5, 25, 55, 100, 160, 215, 285)
+SCREENSHOT_BUDGET = 24 * 1024**2
+LOG_LIMIT = 8 * 1024**2
+FOCUS_LIMIT = 512 * 1024
+MAX_FOCUS_LINE = 8192
 
 
 def require(ok, message):
@@ -127,43 +134,154 @@ def direct_argv(iso,kernel,initrd,temp,out):
     return base
 
 
-def grab(qmp,scratch,output,seconds):
+class ScreenCollection:
+    """Bound unique, genuine PNGs; retain the newest distinct framebuffer."""
+    def __init__(self, output, budget=SCREENSHOT_BUDGET):
+        self.output=output
+        require(budget>0,"Invalid screenshot budget")
+        self.budget=budget
+        self.total=0
+        self.retained=OrderedDict()
+        self.frames=[]
+        self.final_image=None
+
+    def add(self, frame, seconds):
+        # Include mode and dimensions: pixel bytes alone can alias.
+        key=hashlib.sha256(repr((frame.mode,frame.size)).encode()+frame.tobytes()).hexdigest()
+        record={"elapsed_seconds":seconds,"image":None,"size":list(frame.size),
+                "pixel_sha256":key}
+        if key in self.retained:
+            name,length=self.retained[key]
+            self.retained.move_to_end(key)
+            record.update(image=name,deduplicated=True)
+        else:
+            encoded=io.BytesIO()
+            frame.save(encoded,format="PNG")
+            length=encoded.tell()
+            require(length <= self.budget,"Single PNG exceeds screenshot budget")
+            while self.total+length>self.budget:
+                _,(old_name,old_length)=self.retained.popitem(last=False)
+                (self.output/old_name).unlink()
+                self.total-=old_length
+                for earlier in self.frames:
+                    if earlier["image"]==old_name:
+                        earlier.update(image=None,evicted_to_keep_latest=True)
+            name=f"screen-{seconds:03d}s.png"
+            with (self.output/name).open("xb") as f:
+                f.write(encoded.getbuffer())
+            self.retained[key]=(name,length)
+            self.total+=length
+            record["image"]=name
+        self.frames.append(record)
+        self.final_image=record["image"]
+        return record
+
+
+def grab(qmp,scratch,collection,seconds):
     ppm=scratch/"frame.ppm"
     qmp.rpc("screendump",{"filename":str(ppm)})
+    require(ppm.is_file() and 0<ppm.stat().st_size<=LOG_LIMIT,"Unexpected framebuffer file size")
     with Image.open(ppm) as frame:
+        # QEMU RGB PPM is capped by the VM child file-size limit; validate
+        # dimensions before decompressing any data in the host process.
+        require(frame.format=="PPM" and frame.mode=="RGB"
+                and 0<frame.width*frame.height*3<=LOG_LIMIT,"Unexpected framebuffer format/size")
         frame.load()
-        target=output/f"screen-{seconds:03d}s.png"
-        frame.save(target,format="PNG")
-        return {"elapsed_seconds":seconds,"image":target.name,"size":list(frame.size),
-                "pixel_sha256":hashlib.sha256(frame.tobytes()).hexdigest()}
+        return collection.add(frame,seconds)
+
+
+def qemu_file_limit():
+    """Hard per-file upper bound applied only to the QEMU child process."""
+    _,hard=resource.getrlimit(resource.RLIMIT_FSIZE)
+    cap=LOG_LIMIT if hard==resource.RLIM_INFINITY else min(LOG_LIMIT,hard)
+    resource.setrlimit(resource.RLIMIT_FSIZE,(cap,cap))
+    resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+
+
+def check_runtime(vm,output,until):
+    # Poll while waiting for the next screenshot, not only after the VM exits.
+    # RLIMIT_FSIZE independently bounds each QEMU-created file even if polling
+    # is delayed; abort rather than concealing a cap-stopped log.
+    while True:
+        for name in ("serial.log","qemu.log"):
+            path=output/name
+            if path.exists() and path.stat().st_size>=LOG_LIMIT:
+                raise RuntimeError(f"VM log hit runtime size limit: {name}")
+        if vm.poll() is not None:
+            raise RuntimeError(f"VM exited early: {vm.returncode}")
+        now=time.monotonic()
+        if now>=until:
+            return
+        time.sleep(min(1,until-now))
+
+
+def cap_file(path,limit):
+    require(limit>=64,"Invalid file byte limit")
+    if not path.is_file():
+        return 0
+    size=path.stat().st_size
+    if size>limit:
+        marker=b"\n... log truncated ...\n"
+        front=(limit-len(marker))//2
+        back=limit-len(marker)-front
+        with path.open("rb") as f:
+            start=f.read(front)
+            f.seek(-back,os.SEEK_END)
+            tail=f.read(back)
+        path.write_bytes(start+marker+tail)
+    return size
+
+
+def focused_excerpt(serial,destination,limit=FOCUS_LIMIT):
+    # Stream bounded chunks; never read the whole serial or an unbounded line.
+    # Keep the latest relevant guest text within the separate byte budget.
+    require(limit>0,"Invalid focused log limit")
+    relevant=re.compile(r"cutefish|display.manager|graphical.target|drm|virtio|egl|gbm|failed|pam|tty2|error",re.I)
+    ansi=re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+    lines=deque()
+    total=0
+    with serial.open("rb") as f:
+        remaining=LOG_LIMIT
+        while remaining:
+            raw=f.readline(min(65536,remaining))
+            if not raw:
+                break
+            remaining-=len(raw)
+            # Treat CR-delimited kernel/console output like newline-delimited.
+            clean=ansi.sub("",raw.decode(errors="replace"))
+            for line in clean.splitlines():
+                if not relevant.search(line):
+                    continue
+                data=(line+"\n").encode()
+                if len(data)>MAX_FOCUS_LINE:
+                    marker=b" ... [focused line truncated]\n"
+                    data=data[:MAX_FOCUS_LINE-len(marker)]+marker
+                if len(data)>limit:
+                    data=data[:limit-1]+b"\n"
+                while lines and total+len(data)>limit:
+                    total-=len(lines.popleft())
+                lines.append(data)
+                total+=len(data)
+    with destination.open("wb") as f:
+        for line in lines:
+            f.write(line)
+    return total
 
 
 def finish_logs(output):
-    """Save bounded, guest-only serial evidence and a focused text excerpt."""
-    limit=8*1024**2
+    """Cap both log files and create bounded focused serial evidence."""
     serial=output/"serial.log"
-    if not serial.is_file():
-        return 0
-    size=serial.stat().st_size
-    if size>limit:
-        with serial.open("rb") as f:
-            start=f.read(limit//2)
-            f.seek(-limit//2,os.SEEK_END)
-            tail=f.read()
-        serial.write_bytes(start+b"\n... serial log truncated ...\n"+tail)
-    content=serial.read_text(errors="replace")
-    # Keep raw serial separately; no commands are interpreted from guest output.
-    clean=re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]","",content)
-    focus=[]
-    for line in clean.splitlines():
-        if re.search(r"cutefish|display.manager|graphical.target|drm|virtio|egl|gbm|failed|pam|tty2|error",line,re.I):
-            focus.append(line)
-    (output/"serial-focused.txt").write_text("\n".join(focus[-2000:])+"\n")
-    return size
+    sizes={"serial_original_bytes":cap_file(serial,LOG_LIMIT),
+           "qemu_log_original_bytes":cap_file(output/"qemu.log",LOG_LIMIT),
+           "focused_bytes":0}
+    if serial.is_file():
+        sizes["focused_bytes"]=focused_excerpt(serial,output/"serial-focused.txt")
+    return sizes
 
 
 def capture(iso,output):
     output.mkdir(parents=True,exist_ok=False)
+    collection=ScreenCollection(output)
     report={"boot_mode":"direct-kernel","bios_uefi_bootloader_test":False,
             "original_iso_unchanged":False,"desktop_verified":False,"frames":[]}
     try:
@@ -174,7 +292,7 @@ def capture(iso,output):
             print("Starting direct kernel diagnostic of the exact verified original ISO; no keyboard input.",flush=True)
             with (output/"qemu.log").open("wb") as error_log:
                 vm=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
-                                    stderr=error_log,bufsize=0,
+                                    stderr=error_log,bufsize=0,preexec_fn=qemu_file_limit,
                                     env={"PATH":os.defpath,"LANG":"C","HOME":str(scratch)})
                 qmp=None
                 try:
@@ -187,10 +305,9 @@ def capture(iso,output):
                             "Expected only original read-only virtual CD")
                     begin=time.monotonic()
                     for elapsed in CAPTURES:
-                        time.sleep(max(0,begin+elapsed-time.monotonic()))
-                        if vm.poll() is not None:
-                            raise RuntimeError(f"VM exited early: {vm.returncode}")
-                        report["frames"].append(grab(qmp,scratch,output,elapsed))
+                        check_runtime(vm,output,begin+elapsed)
+                        grab(qmp,scratch,collection,elapsed)
+                        check_runtime(vm,output,time.monotonic())
                         serial=output/"serial.log"
                         print("Captured",elapsed,"s; serial bytes:",serial.stat().st_size if serial.exists() else 0,flush=True)
                     report["qmp_status"]=qmp.rpc("query-status")
@@ -210,7 +327,10 @@ def capture(iso,output):
         report["error"]=str(exc)
         raise
     finally:
-        report["serial_original_bytes"]=finish_logs(output)
+        report.update(finish_logs(output))
+        report["frames"]=collection.frames
+        report["final_image"]=collection.final_image
+        report["screenshot_retained_bytes"]=collection.total
         report["serial_diagnostics_received"]=report["serial_original_bytes"]>0
         (output/"direct-boot.json").write_text(json.dumps(report,indent=2)+"\n")
     if report["serial_original_bytes"]==0:
